@@ -206,7 +206,7 @@ function deactivateVault(vaultId, ownerLineId) {
   for (let r = 1; r < data.length; r++) {
     const row = data[r];
     // Index 2: ownerLineId, Index 10: status
-    if (row[0] === vaultId && row[2] === ownerLineId && (row[10] === 'ACTIVE' || row[10] === 'REMINDER')) {
+    if (row[0] === vaultId && row[2] === ownerLineId && (row[10] === 'ACTIVE' || row[10] === 'REMINDER' || row[10] === 'FINAL_WARNING')) {
       sh.getRange(r + 1, 11).setValue('DEACTIVATED'); // update status (Col 11)
       
       // *** BUG FIX: Force the Sheet to update immediately ***
@@ -216,7 +216,7 @@ function deactivateVault(vaultId, ownerLineId) {
       return true;
     }
   }
-  Logger.log(`Deactivation failed: Vault ${vaultId} not found or not ACTIVE/REMINDER for Line ID: ${ownerLineId}`);
+  Logger.log(`Deactivation failed: Vault ${vaultId} not found or not ACTIVE/REMINDER/FINAL_WARNING for Line ID: ${ownerLineId}`);
   return false;
 }
 
@@ -276,8 +276,8 @@ function checkinByLineId(lineId) {
   // Index 10: status, Index 9: lastCheckinISO, Index 12: lastReminderISO
   for (let r = 1; r < data.length; r++) {
     const row = data[r];
-    // Check by Line ID and ensure status is ACTIVE or REMINDER
-    if (row[2] === lineId && (row[10] === 'ACTIVE' || row[10] === 'REMINDER')) {
+    // Check by Line ID and ensure status is ACTIVE, REMINDER, or FINAL_WARNING
+    if (row[2] === lineId && (row[10] === 'ACTIVE' || row[10] === 'REMINDER' || row[10] === 'FINAL_WARNING')) {
       sh.getRange(r + 1, 10).setValue(nowISO); // update lastCheckinISO (Col 10)
       sh.getRange(r + 1, 11).setValue('ACTIVE'); // set status to ACTIVE (Col 11)
       sh.getRange(r + 1, 13).setValue('');    // clear lastReminderISO (Col 13)
@@ -291,7 +291,7 @@ function checkinByLineId(lineId) {
     SpreadsheetApp.flush(); 
     return { ok: true, message: `เช็กอินสำเร็จ! Vault ทั้ง ${updatedCount} รายการของคุณถูกต่ออายุแล้ว` };
   } else {
-    return { ok: false, message: 'ไม่พบ Vault ที่อยู่ในสถานะ ACTIVE หรือ REMINDER ให้เช็กอิน' };
+    return { ok: false, message: 'ไม่พบ Vault ที่อยู่ในสถานะ ACTIVE, REMINDER หรือ FINAL_WARNING ให้เช็กอิน' };
   }
 }
 
@@ -325,7 +325,7 @@ function checkinVault(ownerLineId, vaultId, ownerEmail) {
       }
       
       // 3. Validate Status
-      if (status === 'ACTIVE' || status === 'REMINDER') {
+      if (status === 'ACTIVE' || status === 'REMINDER' || status === 'FINAL_WARNING') {
         // Update check-in time and status
         sh.getRange(r+1, 10).setValue(nowISO); // lastCheckinISO (Col 10)
         sh.getRange(r+1, 11).setValue('ACTIVE'); // status (Col 11)
@@ -763,6 +763,96 @@ function createDeactivationFlex(activeVaults) {
     };
 }
 
+/**
+ * [NEW] Creates a Flex Message for the FINAL WARNING before activation.
+ * @param {string} sheetUrl - URL to the vault index sheet.
+ * @param {number} finalGraceHours - The final hours left.
+ * @param {number} [vaultCount=1] - The number of vaults.
+ * @returns {Object} Line Flex Message object.
+ */
+function createFinalWarningFlex(sheetUrl, finalGraceHours, vaultCount = 1) {
+  const titleText = vaultCount > 1 
+    ? `Vault ${vaultCount} รายการ กำลังจะถูกเผยแพร่!`
+    : `เอกสารความลับของคุณกำลังจะถูกเผยแพร่!`;
+    
+  return {
+    type: "flex",
+    altText: "🚨โอกาสสุดท้าย! ระบบกำลังจะเผยแพร่เอกสารของคุณ",
+    contents: {
+      type: "bubble",
+      header: {
+        type: "box",
+        layout: "vertical",
+        contents: [
+          {
+            type: "text",
+            text: "🚨 โอกาสสุดท้าย! 🚨",
+            weight: "bold",
+            size: "xl",
+            align: "center",
+            color: "#FFFFFF"
+          }
+        ],
+        backgroundColor: "#b91c1c", // Darker red for urgency
+        paddingAll: "20px"
+      },
+      body: {
+        type: "box",
+        layout: "vertical",
+        contents: [
+          {
+            type: "text",
+            text: titleText,
+            wrap: true,
+            weight: "bold",
+            margin: "md",
+            align: "center",
+            size: "lg",
+            color: "#b91c1c"
+          },
+          {
+            type: "text",
+            text: `นี่คือการแจ้งเตือนครั้งสุดท้าย! เนื่องจากเลยระยะเวลา Grace Period มาแล้ว\n\nระบบจะทำการแชร์เอกสารของคุณให้ Trusted Contacts ภายใน ${finalGraceHours} ชั่วโมงข้างหน้า!`,
+            wrap: true,
+            color: "#4a5568",
+            size: "md",
+            margin: "lg",
+            align: "center"
+          }
+        ],
+        spacing: "md",
+        paddingAll: "20px"
+      },
+      footer: {
+        type: "box",
+        layout: "vertical",
+        spacing: "sm",
+        contents: [
+          {
+            type: "button",
+            style: "primary",
+            color: "#000000", // Black for urgent contrast
+            action: {
+              type: "postback",
+              label: "🛑 ฉันยังอยู่ (หยุดการเผยแพร่)",
+              data: "action=checkin",
+              displayText: "ฉันยังอยู่ (Check In)"
+            },
+            height: "sm"
+          }
+        ]
+      },
+      styles: {
+        body: {
+          backgroundColor: "#fef2f2"
+        },
+        footer: {
+          separator: true
+        }
+      }
+    }
+  };
+}
 
 function sendLinePush(toLineUserId, payloadContent) {
   const token = getScriptProps().getProperty('LINE_CHANNEL_ACCESS_TOKEN');
@@ -818,6 +908,7 @@ function scheduledCheck() {
 
   // [NEW] Collector object to group overdue vaults by user
   const usersToRemind = {};
+  const usersForFinalWarning = {}; // For Final Warning state
 
   console.log(`Found ${data.length - 1} vaults to check.`);
 
@@ -847,7 +938,7 @@ function scheduledCheck() {
       
       // console.log(`Processing vault ${vaultId} with status: ${status}`);
       
-      if (status !== 'ACTIVE' && status !== 'REMINDER') {
+      if (status !== 'ACTIVE' && status !== 'REMINDER' && status !== 'FINAL_WARNING') {
         // console.log(`Vault ${vaultId} status is ${status}. Skipping check.`);
         continue;
       }
@@ -867,12 +958,15 @@ function scheduledCheck() {
       // console.log(`Vault ${vaultId}: lastCheckin=${lastCheckinISO}, overdue=${overdue}, fullyOverdue=${fullyOverdue}`);
 
       // **********************************************
-      // 1. ACTIVATION LOGIC (overdue + grace period passed)
-      // (Logic remains unchanged, processed individually)
+      // 1. ACTIVATION LOGIC (overdue + grace period passed + final warning passed)
       // **********************************************
-      if (fullyOverdue && (status === 'REMINDER' || (status === 'ACTIVE' && graceHours === 0))) {
+      const finalGraceHours = 12; // FINAL GRACE PERIOD (Hours)
+      const finalActivationTime = new Date(lastReminderTime.getTime() + (finalGraceHours * 60 * 60 * 1000));
+      const isFinalOverdue = now >= finalActivationTime;
+
+      if (status === 'FINAL_WARNING' && isFinalOverdue) {
         
-        console.log(`[ACTIVATE TRIGGER] Vault ${vaultId} is fully overdue! Status: ${status}. Attempting activation...`);
+        console.log(`[ACTIVATE TRIGGER] Vault ${vaultId} is fully overdue after FINAL WARNING! Status: ${status}. Attempting activation...`);
         
         // --- [NEW] Start Retry Logic: Wrap all activation tasks in a try/catch
         try {
@@ -971,6 +1065,30 @@ function scheduledCheck() {
         
       } 
       // **********************************************
+      // 1.5 [NEW] FINAL WARNING LOGIC (Collects for batch processing)
+      // **********************************************
+      else if (fullyOverdue && (status === 'REMINDER' || (status === 'ACTIVE' && graceHours === 0))) {
+        console.log(`[FINAL WARNING COLLECT] Vault ${vaultId} is fully overdue. Moving to FINAL_WARNING.`);
+        
+        const ownerId = ownerLineId || ownerEmail; 
+        if (!ownerId) continue;
+
+        if (!usersForFinalWarning[ownerId]) {
+          usersForFinalWarning[ownerId] = {
+            ownerLineId: ownerLineId,
+            ownerEmail: ownerEmail,
+            overdueVaults: [],
+            docUrl: sh.getParent().getUrl()
+          };
+        }
+        
+        usersForFinalWarning[ownerId].overdueVaults.push({
+          vaultId: vaultId,
+          sheetRow: r + 1,
+          finalGraceHours: finalGraceHours
+        });
+      }
+      // **********************************************
       // 2. [MODIFIED] REMINDER LOGIC (Collects for batch processing)
       // **********************************************
       else if (overdue && status === 'ACTIVE') {
@@ -1025,6 +1143,50 @@ function scheduledCheck() {
   // *************************************************************
   // [NEW] STEP 2: PROCESS BATCHED REMINDERS (AFTER LOOP)
   // *************************************************************
+  // 2.1 Process Final Warnings first
+  console.log(`[BATCH FINAL WARNINGS] Processing final warnings for ${Object.keys(usersForFinalWarning).length} users.`);
+  for (const ownerId in usersForFinalWarning) {
+    try {
+      const userData = usersForFinalWarning[ownerId];
+      const { ownerLineId, ownerEmail, overdueVaults, docUrl } = userData;
+      const vaultCount = overdueVaults.length;
+      if (vaultCount === 0) continue;
+
+      const firstVault = overdueVaults[0]; 
+
+      if (ownerLineId) {
+        const flexMsg = createFinalWarningFlex(docUrl, firstVault.finalGraceHours, vaultCount);
+        sendLinePush(ownerLineId, flexMsg);
+        console.log(`LINE Final Warning sent to ${ownerLineId} for ${vaultCount} vaults.`);
+      }
+      
+      if (ownerEmail) {
+        let emailBody = `🚨 โอกาสสุดท้าย! ระบบ Secret Keeper กำลังจะเปิดเผยความลับของคุณ (${vaultCount} รายการ)\n\n`;
+        emailBody += `เนื่องจากเลยระยะเวลา Grace Period มาแล้ว ระบบจะทำการแชร์เอกสารของคุณให้ Trusted Contacts ภายใน **${firstVault.finalGraceHours} ชั่วโมงข้างหน้า!**\n\n`;
+        emailBody += `หากนี่คือความผิดพลาด (False Alarm) กรุณากดลิงก์ด้านล่างเพื่อยืนยันตัวตนด่วน:\n\n`;
+        
+        overdueVaults.forEach((vault, index) => {
+          const checkinUrl = `${webAppUrl}?action=checkin&vaultId=${vault.vaultId}&email=${encodeURIComponent(ownerEmail)}`;
+          emailBody += `ลิงก์หยุดการเผยแพร่ (Vault ${index + 1}: ${vault.vaultId}):\n${checkinUrl}\n\n`;
+        });
+        emailBody += `---`;
+
+        const subject = `🚨 URGENT: FINAL WARNING - Secret Keeper (${vaultCount} Vaults)`;
+        GmailApp.sendEmail(ownerEmail, subject, emailBody, { name: SENDER_NAME });
+        console.log(`Email Final Warning sent to ${ownerEmail} for ${vaultCount} vaults`);
+      }
+
+      const nowISO = new Date().toISOString();
+      overdueVaults.forEach(vault => {
+        sh.getRange(vault.sheetRow, 11).setValue('FINAL_WARNING'); 
+        sh.getRange(vault.sheetRow, 13).setValue(nowISO); 
+      });
+    } catch (err) {
+      console.log(`[BATCH FINAL WARNING ERROR] Failed to process user ${ownerId}: ${err.message}`);
+    }
+  }
+
+  // 2.2 Process standard reminders
   console.log(`[BATCH REMINDERS] Processing reminders for ${Object.keys(usersToRemind).length} users.`);
             
   for (const ownerId in usersToRemind) {
