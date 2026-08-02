@@ -1,3 +1,6 @@
+// Version: 20260802
+// Changes: Added multi-user LINE authorization (comma-separated LINE_user_ID whitelist) with Shared Check-in across allowed family members, automatic UID display on unauthorized access, and ownerLineId forwarding from web onboarding.
+
 /**
  * Secret Keeper - Apps Script (complete)
  * - Stores vaults (Google Doc) and index in a Sheet named "VaultIndex"
@@ -12,6 +15,14 @@
 /* ---------- Utilities ---------- */
 function getScriptProps() {
   return PropertiesService.getScriptProperties();
+}
+function getAllowedLineIds() {
+  const rawAllowedIds = getScriptProps().getProperty('LINE_user_ID') || '';
+  return rawAllowedIds.split(',').map(id => id.trim()).filter(Boolean);
+}
+function isAllowedUser(userId) {
+  const allowed = getAllowedLineIds();
+  return allowed.includes(userId);
 }
 function getSheet() {
   const ssName = 'VaultIndex';
@@ -55,7 +66,9 @@ function doGet(e) {
   }
   
   // Default: serve simple HTML form for onboarding
-  const html = HtmlService.createTemplateFromFile('onboard').evaluate()
+  const template = HtmlService.createTemplateFromFile('onboard');
+  template.ownerLineId = (e.parameter && e.parameter.ownerLineId) ? e.parameter.ownerLineId : '';
+  const html = template.evaluate()
     .setTitle('Secret Keeper - Create Vault');
   return html;
 }
@@ -116,18 +129,17 @@ function handleTextMessage(userId, replyToken, text, webAppUrl) {
   const sh = getSheet();
   const data = sh.getDataRange().getValues();
   
-  // FIX: ตรวจสอบว่า Line ID ใน Properties ตรงกับผู้ใช้ปัจจุบันหรือไม่
-  const ownerLineIdFromProps = getScriptProps().getProperty('LINE_user_ID');
-  
-  if (userId !== ownerLineIdFromProps) {
-      replyLine(replyToken, 'ขออภัย ระบบนี้อนุญาตให้เฉพาะเจ้าของบัญชีหลักเท่านั้นที่ใช้งานได้');
+  // ตรวจสอบว่า Line ID ของผู้ส่งอยู่ใน Whitelist (LINE_user_ID) หรือไม่
+  if (!isAllowedUser(userId)) {
+      const msg = `ขออภัย บัญชี LINE ของคุณยังไม่ได้รับอนุญาตใช้งานระบบนี้\n\nLINE User ID ของคุณคือ:\n${userId}\n\n(กรุณานำ UID นี้ไปเพิ่มใน Script Properties > LINE_user_ID เพื่อเปิดใช้งาน)`;
+      replyLine(replyToken, msg);
       return;
   }
   
   const input = text.toLowerCase().trim();
 
-  // 1. ตรวจสอบสถานะ Vaults
-  const activeVaults = data.filter(row => row[2] === userId && row[10] === 'ACTIVE');
+  // 1. ตรวจสอบสถานะ Vaults (Shared สำหรับกลุ่ม Whitelist)
+  const activeVaults = data.filter(row => isAllowedUser(row[2]) && row[10] === 'ACTIVE');
   
   if (input === 'register' || input === 'create') {
     // 1.1 ถ้ามี Vault ACTIVE อยู่แล้ว: แนะนำคำสั่ง create
@@ -176,6 +188,11 @@ function handleTextMessage(userId, replyToken, text, webAppUrl) {
 }
 
 function handlePostback(userId, replyToken, data) {
+  if (!isAllowedUser(userId)) {
+    const msg = `ขออภัย บัญชี LINE ของคุณยังไม่ได้รับอนุญาตใช้งานระบบนี้\n\nLINE User ID ของคุณคือ:\n${userId}\n\n(กรุณานำ UID นี้ไปเพิ่มใน Script Properties > LINE_user_ID เพื่อเปิดใช้งาน)`;
+    replyLine(replyToken, msg);
+    return;
+  }
   if (data === 'action=checkin') {
     const result = checkinByLineId(userId); // LINE: Checkin ALL active vaults
     replyLine(replyToken, result.message);
@@ -184,7 +201,7 @@ function handlePostback(userId, replyToken, data) {
     // Return the active vaults list as a Flex message when user taps the 'List' postback button
     const sh = getSheet();
     const allData = sh.getDataRange().getValues();
-    const activeVaults = allData.filter(row => row[2] === userId && row[10] === 'ACTIVE');
+    const activeVaults = allData.filter(row => isAllowedUser(row[2]) && row[10] === 'ACTIVE');
     if (activeVaults.length === 0) {
       const webAppUrl = getScriptProps().getProperty('BASE_WEBAPP_URL');
       replyFlex(replyToken, createDefaultFlex(webAppUrl));
@@ -205,8 +222,8 @@ function deactivateVault(vaultId, ownerLineId) {
   
   for (let r = 1; r < data.length; r++) {
     const row = data[r];
-    // Index 2: ownerLineId, Index 10: status
-    if (row[0] === vaultId && row[2] === ownerLineId && (row[10] === 'ACTIVE' || row[10] === 'REMINDER' || row[10] === 'FINAL_WARNING')) {
+    // Index 2: ownerLineId, Index 10: status (อนุญาตให้สมาชิกใน Whitelist ดำเนินการได้)
+    if (row[0] === vaultId && isAllowedUser(row[2]) && (row[10] === 'ACTIVE' || row[10] === 'REMINDER' || row[10] === 'FINAL_WARNING')) {
       sh.getRange(r + 1, 11).setValue('DEACTIVATED'); // update status (Col 11)
       
       // *** BUG FIX: Force the Sheet to update immediately ***
@@ -276,8 +293,8 @@ function checkinByLineId(lineId) {
   // Index 10: status, Index 9: lastCheckinISO, Index 12: lastReminderISO
   for (let r = 1; r < data.length; r++) {
     const row = data[r];
-    // Check by Line ID and ensure status is ACTIVE, REMINDER, or FINAL_WARNING
-    if (row[2] === lineId && (row[10] === 'ACTIVE' || row[10] === 'REMINDER' || row[10] === 'FINAL_WARNING')) {
+    // Shared Check-in: เช็กอินให้ทุก Vault ที่เป็นของสมาชิกใน Whitelist
+    if (isAllowedUser(row[2]) && (row[10] === 'ACTIVE' || row[10] === 'REMINDER' || row[10] === 'FINAL_WARNING')) {
       sh.getRange(r + 1, 10).setValue(nowISO); // update lastCheckinISO (Col 10)
       sh.getRange(r + 1, 11).setValue('ACTIVE'); // set status to ACTIVE (Col 11)
       sh.getRange(r + 1, 13).setValue('');    // clear lastReminderISO (Col 13)
@@ -355,11 +372,17 @@ function submitVault(data) {
   const sh = getSheet();
   const nowISO = new Date().toISOString();
   
-  const ownerLineIdFromProps = getScriptProps().getProperty('LINE_user_ID');
+  const allowedLineIds = getAllowedLineIds();
   
-  if (!ownerLineIdFromProps) {
+  if (allowedLineIds.length === 0) {
       Logger.log('ERROR: LINE_user_ID is missing in Script Properties. Please set it.');
       return { ok: false, error: 'LINE_user_ID is missing. Cannot create Vault.' };
+  }
+  
+  // Determine ownerLineId from submitted data or fallback to first allowed UID
+  let targetOwnerLineId = (data && data.ownerLineId) ? data.ownerLineId : '';
+  if (!targetOwnerLineId || !allowedLineIds.includes(targetOwnerLineId)) {
+      targetOwnerLineId = allowedLineIds[0];
   }
   
   // 1. Create Google Doc
@@ -390,7 +413,7 @@ function submitVault(data) {
   const newRow = [
     generateId('VAULT'),
     Session.getActiveUser().getEmail(), // ownerEmail (GAS deployer)
-    ownerLineIdFromProps,
+    targetOwnerLineId,
     docId,
     docUrl,
     filesFolderId, // Files/Folder ID

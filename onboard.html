@@ -217,6 +217,9 @@
         statusEl.style.color = "#ff9800";
         countdownBox.innerHTML = "";
 
+        const urlParams = new URLSearchParams(window.location.search);
+        const ownerLineIdFromUrl = urlParams.get('ownerLineId') || "<?= ownerLineId ?>";
+
         const data = {
           vaultTitle: document.getElementById("vaultTitle").value.trim(),
           secretContent: document.getElementById("secretContent").value.trim(),
@@ -224,6 +227,7 @@
           trusteesCSV: document.getElementById("trustees").value.trim(),
           checkinDays: document.getElementById("checkinDays").value.trim(),
           graceHours: document.getElementById("graceHours").value.trim(),
+          ownerLineId: ownerLineIdFromUrl
         };
 
         google.script.run
