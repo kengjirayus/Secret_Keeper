@@ -97,7 +97,7 @@ flowchart TD
 
     subgraph CheckinFlow [กระบวนการ Check-in]
         UserResponse[User ตอบกลับ Check-in] --> CheckinMethod{ช่องทาง Check-in}
-        CheckinMethod -->|LINE คำสั่ง checkin| ResetAll[ต่ออายุทุก Vault ACTIVE/REMINDER/FINAL_WARNING<br/>ของผู้ใช้ใน Whitelist (Shared Check-in)]
+        CheckinMethod -->|LINE คำสั่ง checkin| ResetAll["ต่ออายุทุก Vault ACTIVE/REMINDER/FINAL_WARNING<br/>ของผู้ใช้ใน Whitelist (Shared Check-in)"]
         CheckinMethod -->|Email/Web Fallback Link| ResetOne[ต่ออายุ Vault เฉพาะรายการที่ระบุ]
         ResetAll --> ResetStatus[เปลี่ยนสถานะเป็น ACTIVE<br/>อัปเดต lastCheckinISO<br/>เคลียร์ lastReminderISO & activatedNotified]
         ResetOne --> ResetStatus
