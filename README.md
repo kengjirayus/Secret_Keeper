@@ -43,8 +43,8 @@ flowchart TD
     CheckWhitelist -->|ใช่| Register[User ส่งคำสั่ง 'register' หรือ 'create']
     Register --> CheckActive{มี Vault<br/>ACTIVE อยู่แล้ว?}
     
-    CheckActive -->|ใช่ (พิมพ์ register)| ShowActive[แสดง Flex Message:<br/>คุณมี Vault อยู่แล้ว<br/>+ ปุ่มสร้างใหม่ / ดูรายการ]
-    CheckActive -->|ไม่ (หรือพิมพ์ create)| OpenWeb[เปิด Web App พร้อม<br/> ownerLineId ใน parameter]
+    CheckActive -->|"ใช่ (พิมพ์ register)"| ShowActive[แสดง Flex Message:<br/>คุณมี Vault อยู่แล้ว<br/>+ ปุ่มสร้างใหม่ / ดูรายการ]
+    CheckActive -->|"ไม่ (หรือพิมพ์ create)"| OpenWeb[เปิด Web App พร้อม<br/> ownerLineId ใน parameter]
     
     ShowActive --> End1
     
