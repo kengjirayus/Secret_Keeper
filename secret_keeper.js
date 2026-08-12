@@ -1,5 +1,9 @@
-// Version: 20260802
-// Changes: Added multi-user LINE authorization (comma-separated LINE_user_ID whitelist) with Shared Check-in across allowed family members, automatic UID display on unauthorized access, and ownerLineId forwarding from web onboarding.
+// Version: 20260812
+// Changes: 
+// - Changed LINE push notifications to broadcast to ALL users in the LINE_user_ID whitelist (Reminders, Final Warnings, Activations).
+// - Fixed webhook parsing bug to handle charset in Content-Type (e.g., application/json; charset=utf-8) in doPost.
+// - Fixed LINE ID trimming in isAllowedUser to ignore trailing spaces from database or webhook payloads.
+// - (20260802) Added multi-user LINE authorization (comma-separated LINE_user_ID whitelist) with Shared Check-in across allowed family members, automatic UID display on unauthorized access, and ownerLineId forwarding from web onboarding.
 
 /**
  * Secret Keeper - Apps Script (complete)
@@ -21,8 +25,9 @@ function getAllowedLineIds() {
   return rawAllowedIds.split(',').map(id => id.trim()).filter(Boolean);
 }
 function isAllowedUser(userId) {
+  if (!userId) return false;
   const allowed = getAllowedLineIds();
-  return allowed.includes(userId);
+  return allowed.includes(String(userId).trim());
 }
 function getSheet() {
   const ssName = 'VaultIndex';
@@ -106,7 +111,7 @@ function handleWebCheckin(e) {
 /* ---------- Web App (form submission and LINE webhook) ---------- */
 function doPost(e) {
   const lineWebhookProxyUrl = getScriptProps().getProperty('BASE_WEBAPP_URL');
-  if (e.postData.type === 'application/json') {
+  if (e.postData && e.postData.type && e.postData.type.includes('application/json')) {
     const payload = JSON.parse(e.postData.contents);
     
     // LINE Webhook Handling
@@ -910,6 +915,16 @@ function sendLinePush(toLineUserId, payloadContent) {
   Logger.log('LINE Push Response: ' + response.getResponseCode() + ' Body: ' + response.getContentText());
 }
 
+/**
+ * Broadcasts a LINE push message to all users in the whitelist
+ */
+function broadcastLinePush(payloadContent) {
+  const allowedIds = getAllowedLineIds();
+  allowedIds.forEach(id => {
+    sendLinePush(id, payloadContent);
+  });
+}
+
 
 /* ---------- Scheduler: daily check ---------- */
 /**
@@ -1064,10 +1079,10 @@ function scheduledCheck() {
                 GmailApp.sendEmail(ownerEmail, ownerSubject, ownerBody, { name: SENDER_NAME });
                 console.log(`Owner notified by email for Vault ${vaultId} (sender: ${SENDER_NAME})`);
             }
-            if (ownerLineId) {
+            if (getAllowedLineIds().length > 0) {
               const ownerAlertLineText = `🚨 ALERT: Vault ID ${vaultId} ถูกเปิดเผยแล้ว! เอกสารถูกแชร์ไปยังผู้ติดต่อที่ไว้ใจ\n\n❌ หากผิดพลาด: โปรดเข้า Drive และ **ยกเลิกการแชร์ทันที!** (ตรวจสอบ Email สำหรับคำแนะนำฉบับเต็ม)`;
-              sendLinePush(ownerLineId, ownerAlertLineText);
-              console.log(`Owner notified by LINE for Vault ${vaultId}`);
+              broadcastLinePush(ownerAlertLineText);
+              console.log(`All allowed users notified by LINE for Vault ${vaultId}`);
             }
 
             // Mark as notified
@@ -1177,10 +1192,10 @@ function scheduledCheck() {
 
       const firstVault = overdueVaults[0]; 
 
-      if (ownerLineId) {
+      if (getAllowedLineIds().length > 0) {
         const flexMsg = createFinalWarningFlex(docUrl, firstVault.finalGraceHours, vaultCount);
-        sendLinePush(ownerLineId, flexMsg);
-        console.log(`LINE Final Warning sent to ${ownerLineId} for ${vaultCount} vaults.`);
+        broadcastLinePush(flexMsg);
+        console.log(`LINE Final Warning broadcasted to all allowed users for ${vaultCount} vaults.`);
       }
       
       if (ownerEmail) {
@@ -1226,15 +1241,15 @@ function scheduledCheck() {
       // 1. Primary Reminder: LINE Flex Message (One message for all)
       // The "Check In" button in this Flex triggers `checkinByLineId`,
       // which correctly checks in ALL vaults for that user.
-      if (ownerLineId) {
+      if (getAllowedLineIds().length > 0) {
         const flexMsg = createCheckinReminderFlex(
           firstVault.checkinDays, // Just use the first vault's info for display
           firstVault.graceHours,
           docUrl,
           vaultCount // [NEW] Pass the count
         );
-        sendLinePush(ownerLineId, flexMsg); // send Flex Message object
-        console.log(`LINE Flex Reminder sent to ${ownerLineId} for ${vaultCount} vaults.`);
+        broadcastLinePush(flexMsg); // send Flex Message object
+        console.log(`LINE Flex Reminder broadcasted to all allowed users for ${vaultCount} vaults.`);
       }
       
       // 2. Fallback/Secondary Reminder: Email (One email, multiple links)
