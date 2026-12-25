@@ -1,18 +1,20 @@
-// Version: 20260812
-// Changes: 
-// - Changed LINE push notifications to broadcast to ALL users in the LINE_user_ID whitelist (Reminders, Final Warnings, Activations).
-// - Fixed webhook parsing bug to handle charset in Content-Type (e.g., application/json; charset=utf-8) in doPost.
-// - Fixed LINE ID trimming in isAllowedUser to ignore trailing spaces from database or webhook payloads.
+// Version: 20261225
+// Changes:
+// - Added Local Computer Human-Activity Heartbeat endpoint (doPost action='heartbeat') with HEARTBEAT_SECRET verification, LockService concurrency protection, and guarded policy (renews ACTIVE/REMINDER only; never clears FINAL_WARNING).
+// - Added auto-migrated Col 15 (lastCheckinSource: LINE, EMAIL, DEVICE:<name>, CREATED) and LINE 'status' command (Flex card).
+// - Fixed LINE 'list'/'deactivate'/'status' filter to include REMINDER and FINAL_WARNING vaults alongside ACTIVE.
+// - (20260812) Changed LINE push notifications to broadcast to ALL users in the LINE_user_ID whitelist (Reminders, Final Warnings, Activations), fixed Content-Type charset parsing in doPost, and trimmed LINE IDs in isAllowedUser.
 // - (20260802) Added multi-user LINE authorization (comma-separated LINE_user_ID whitelist) with Shared Check-in across allowed family members, automatic UID display on unauthorized access, and ownerLineId forwarding from web onboarding.
 
 /**
  * Secret Keeper - Apps Script (complete)
  * - Stores vaults (Google Doc) and index in a Sheet named "VaultIndex"
- * - LINE webhook: handle "register", "deactivate", and postback "checkin"
+ * - LINE webhook: handle "register", "checkin", "status", "list", "deactivate", and postbacks
+ * - Local Heartbeat endpoint: action="heartbeat" for macOS/Windows human-activity auto check-in
  * - Scheduled daily check: scheduledCheck -> activate vaults if overdue
  *
  * IMPORTANT:
- * - Set Script Properties: LINE_CHANNEL_ACCESS_TOKEN, LINE_CHANNEL_SECRET (optional), ADMIN_EMAIL, BASE_WEBAPP_URL, LINE_user_ID, **EMAIL_SENDER_NAME**
+ * - Set Script Properties: LINE_CHANNEL_ACCESS_TOKEN, LINE_CHANNEL_SECRET (optional), ADMIN_EMAIL, BASE_WEBAPP_URL, LINE_user_ID, EMAIL_SENDER_NAME, HEARTBEAT_SECRET (optional, required for local computer auto check-in)
  * - Deploy web app and set LINE webhook to the web app URL
  */
 
@@ -43,10 +45,55 @@ function getSheet() {
     sh.appendRow([
       'vaultId','ownerEmail','ownerLineId','docId','docUrl','filesFolderId','trustees','checkinDays','graceHours', // เพิ่ม 'filesFolderId' ที่ index 5
       'lastCheckinISO','status','createdAt','lastReminderISO',
-      'activatedNotified' // NEW: timestamp when owner was notified about ACTIVATED (prevents duplicates)
+      'activatedNotified', // timestamp when owner was notified about ACTIVATED (prevents duplicates)
+      'lastCheckinSource'  // NEW (Col 15): LINE, EMAIL, DEVICE:<name>, CREATED
     ]);
   }
   return ss.getActiveSheet();
+}
+
+/**
+ * Ensures backward-compatible Col 15 header ('lastCheckinSource') exists on older Sheets.
+ */
+function ensureLastCheckinSourceHeader(sh, data) {
+  if (!data || data.length === 0) return;
+  if (!data[0][14]) {
+    sh.getRange(1, 15).setValue('lastCheckinSource');
+  }
+}
+
+/**
+ * Constant-time string comparison for secret tokens.
+ */
+function constantTimeEqual(a, b) {
+  if (typeof a !== 'string' || typeof b !== 'string') return false;
+  if (a.length === 0 || a.length !== b.length) return false;
+  let diff = 0;
+  for (let i = 0; i < a.length; i++) {
+    diff |= a.charCodeAt(i) ^ b.charCodeAt(i);
+  }
+  return diff === 0;
+}
+
+/**
+ * Returns true if vault is in an active/manageable lifecycle state.
+ */
+function isManageableVaultStatus(status) {
+  return status === 'ACTIVE' || status === 'REMINDER' || status === 'FINAL_WARNING';
+}
+
+/**
+ * Formats an ISO date string into Asia/Bangkok readable format for LINE Flex messages.
+ */
+function formatThaiTimestamp(isoString) {
+  if (!isoString) return '-';
+  try {
+    const d = new Date(isoString);
+    if (isNaN(d.getTime())) return String(isoString);
+    return Utilities.formatDate(d, 'Asia/Bangkok', 'yyyy-MM-dd HH:mm') + ' ICT';
+  } catch (e) {
+    return String(isoString);
+  }
 }
 function generateId(prefix){
   return prefix + '-' + Utilities.getUuid();
@@ -108,14 +155,33 @@ function handleWebCheckin(e) {
   }
 }
 
-/* ---------- Web App (form submission and LINE webhook) ---------- */
+/* ---------- Web App (form submission, LINE webhook, and Local Heartbeat) ---------- */
 function doPost(e) {
   const lineWebhookProxyUrl = getScriptProps().getProperty('BASE_WEBAPP_URL');
-  if (e.postData && e.postData.type && e.postData.type.includes('application/json')) {
-    const payload = JSON.parse(e.postData.contents);
-    
-    // LINE Webhook Handling
-    if (payload.events && payload.events.length > 0) {
+  if (!e || !e.postData || !e.postData.contents) {
+    return ContentService.createTextOutput('Error: Empty Request');
+  }
+
+  const contentType = (e.postData.type || '').toLowerCase();
+  if (contentType.includes('application/json')) {
+    let payload;
+    try {
+      payload = JSON.parse(e.postData.contents);
+    } catch (err) {
+      Logger.log('Invalid JSON payload in doPost: ' + err.message);
+      return ContentService.createTextOutput('Error: Invalid JSON');
+    }
+
+    // 1. Local Computer Human-Activity Heartbeat Endpoint
+    if (payload && payload.action === 'heartbeat') {
+      const result = handleLocalHeartbeat(payload);
+      return ContentService
+        .createTextOutput(JSON.stringify(result))
+        .setMimeType(ContentService.MimeType.JSON);
+    }
+
+    // 2. LINE Webhook Handling
+    if (payload && payload.events && payload.events.length > 0) {
       payload.events.forEach(event => {
         Logger.log('LINE Event Type: ' + event.type);
         if (event.type === 'message' && event.message.type === 'text') {
@@ -124,10 +190,116 @@ function doPost(e) {
           handlePostback(event.source.userId, event.replyToken, event.postback.data);
         }
       });
-      return ContentService.createTextOutput("OK"); // Return 200 OK for LINE
+      return ContentService.createTextOutput('OK'); // Return 200 OK for LINE
     }
   }
-  return ContentService.createTextOutput("Error: Invalid Request");
+  return ContentService.createTextOutput('Error: Invalid Request');
+}
+
+/**
+ * Handles local computer heartbeat check-in requests.
+ * Guarded Policy:
+ * - Requires valid HEARTBEAT_SECRET (min 16 chars) in Script Properties.
+ * - Renews ACTIVE and REMINDER vaults for the target owner (defaults to first LINE_user_ID, or payload.ownerLineId if whitelisted).
+ * - NEVER clears FINAL_WARNING (requires manual LINE or Email check-in).
+ */
+function handleLocalHeartbeat(payload) {
+  const props = getScriptProps();
+  const expectedSecret = (props.getProperty('HEARTBEAT_SECRET') || '').trim();
+  const allowedLineIds = getAllowedLineIds();
+
+  if (!expectedSecret || expectedSecret.length < 16) {
+    Logger.log('[HEARTBEAT REJECTED] HEARTBEAT_SECRET is not set or too short (< 16 chars).');
+    return { ok: false, error: 'Heartbeat is not configured on server (HEARTBEAT_SECRET missing or < 16 chars).' };
+  }
+
+  if (!payload || !constantTimeEqual(String(payload.token || '').trim(), expectedSecret)) {
+    Logger.log('[HEARTBEAT REJECTED] Invalid token.');
+    return { ok: false, error: 'Unauthorized: Invalid heartbeat token.' };
+  }
+
+  if (allowedLineIds.length === 0) {
+    Logger.log('[HEARTBEAT REJECTED] LINE_user_ID is missing in Script Properties.');
+    return { ok: false, error: 'Server misconfigured: LINE_user_ID is missing.' };
+  }
+
+  let targetLineId = allowedLineIds[0];
+  if (payload.ownerLineId) {
+    const requestedId = String(payload.ownerLineId).trim();
+    if (!allowedLineIds.includes(requestedId)) {
+      Logger.log('[HEARTBEAT REJECTED] Requested ownerLineId is not in LINE_user_ID whitelist: ' + requestedId);
+      return { ok: false, error: 'Unauthorized: ownerLineId is not allowed.' };
+    }
+    targetLineId = requestedId;
+  }
+
+  const rawDevice = String(payload.device || 'Local-Computer');
+  const deviceName = rawDevice.replace(/[^\w.\- ]/g, '').trim().substring(0, 40) || 'Local-Computer';
+
+  return checkinByHeartbeat(targetLineId, deviceName);
+}
+
+/**
+ * Updates ACTIVE and REMINDER vaults only (strictly skips FINAL_WARNING).
+ */
+function checkinByHeartbeat(lineId, deviceName) {
+  const lock = LockService.getScriptLock();
+  if (!lock.tryLock(15000)) {
+    Logger.log('[HEARTBEAT BUSY] Could not acquire ScriptLock.');
+    return { ok: false, error: 'Server busy, please retry later.' };
+  }
+
+  try {
+    const sh = getSheet();
+    const data = sh.getDataRange().getValues();
+    ensureLastCheckinSourceHeader(sh, data);
+
+    const nowISO = new Date().toISOString();
+    const sourceTag = 'DEVICE:' + deviceName;
+    let updatedCount = 0;
+    let skippedFinalWarningCount = 0;
+
+    for (let r = 1; r < data.length; r++) {
+      const row = data[r];
+      const vaultId = row[0];
+      const rowLineId = String(row[2] || '').trim();
+      const status = row[10];
+
+      if (rowLineId !== lineId) continue;
+
+      if (status === 'ACTIVE' || status === 'REMINDER') {
+        sh.getRange(r + 1, 10).setValue(nowISO);    // lastCheckinISO (Col 10)
+        sh.getRange(r + 1, 11).setValue('ACTIVE');  // status (Col 11)
+        sh.getRange(r + 1, 13).setValue('');        // clear lastReminderISO (Col 13)
+        sh.getRange(r + 1, 15).setValue(sourceTag); // lastCheckinSource (Col 15)
+        Logger.log(`[HEARTBEAT CHECKIN] Vault ${vaultId} renewed by ${sourceTag} (prev status: ${status}).`);
+        updatedCount++;
+      } else if (status === 'FINAL_WARNING') {
+        Logger.log(`[HEARTBEAT SKIP] Vault ${vaultId} is in FINAL_WARNING. Manual LINE/Email check-in required.`);
+        skippedFinalWarningCount++;
+      }
+    }
+
+    if (updatedCount > 0) {
+      SpreadsheetApp.flush();
+    }
+
+    let message = `Heartbeat accepted from ${deviceName}. Updated ${updatedCount} vault(s).`;
+    if (skippedFinalWarningCount > 0) {
+      message += ` WARNING: ${skippedFinalWarningCount} vault(s) in FINAL_WARNING were NOT renewed — manual LINE/Email check-in required!`;
+    }
+
+    return {
+      ok: true,
+      updatedCount: updatedCount,
+      skippedFinalWarningCount: skippedFinalWarningCount,
+      device: deviceName,
+      timestamp: nowISO,
+      message: message
+    };
+  } finally {
+    lock.releaseLock();
+  }
 }
 
 function handleTextMessage(userId, replyToken, text, webAppUrl) {
@@ -143,8 +315,8 @@ function handleTextMessage(userId, replyToken, text, webAppUrl) {
   
   const input = text.toLowerCase().trim();
 
-  // 1. ตรวจสอบสถานะ Vaults (Shared สำหรับกลุ่ม Whitelist)
-  const activeVaults = data.filter(row => isAllowedUser(row[2]) && row[10] === 'ACTIVE');
+  // 1. ตรวจสอบสถานะ Vaults (Shared สำหรับกลุ่ม Whitelist, รวม ACTIVE / REMINDER / FINAL_WARNING)
+  const activeVaults = data.slice(1).filter(row => isAllowedUser(row[2]) && isManageableVaultStatus(row[10]));
   
   if (input === 'register' || input === 'create') {
     // 1.1 ถ้ามี Vault ACTIVE อยู่แล้ว: แนะนำคำสั่ง create
@@ -165,6 +337,14 @@ function handleTextMessage(userId, replyToken, text, webAppUrl) {
     const result = checkinByLineId(userId);
     replyLine(replyToken, result.message);
     
+  } else if (input === 'status') {
+    // 2.5 คำสั่ง status: แสดงสถานะ เวลาเช็กอินล่าสุด และช่องทาง (LINE / EMAIL / DEVICE)
+    if (activeVaults.length === 0) {
+      replyLine(replyToken, 'ไม่พบ Vault ที่กำลังทำงานอยู่ (ACTIVE / REMINDER / FINAL_WARNING)');
+      return;
+    }
+    replyFlex(replyToken, createStatusFlex(activeVaults));
+
   } else if (input === 'list') {
     // 3. คำสั่ง list (ใหม่)
     if (activeVaults.length === 0) {
@@ -202,11 +382,21 @@ function handlePostback(userId, replyToken, data) {
     const result = checkinByLineId(userId); // LINE: Checkin ALL active vaults
     replyLine(replyToken, result.message);
     return;
+  } else if (data === 'action=status') {
+    const sh = getSheet();
+    const allData = sh.getDataRange().getValues();
+    const activeVaults = allData.slice(1).filter(row => isAllowedUser(row[2]) && isManageableVaultStatus(row[10]));
+    if (activeVaults.length === 0) {
+      replyLine(replyToken, 'ไม่พบ Vault ที่กำลังทำงานอยู่');
+    } else {
+      replyFlex(replyToken, createStatusFlex(activeVaults));
+    }
+    return;
   } else if (data === 'action=list') {
     // Return the active vaults list as a Flex message when user taps the 'List' postback button
     const sh = getSheet();
     const allData = sh.getDataRange().getValues();
-    const activeVaults = allData.filter(row => isAllowedUser(row[2]) && row[10] === 'ACTIVE');
+    const activeVaults = allData.slice(1).filter(row => isAllowedUser(row[2]) && isManageableVaultStatus(row[10]));
     if (activeVaults.length === 0) {
       const webAppUrl = getScriptProps().getProperty('BASE_WEBAPP_URL');
       replyFlex(replyToken, createDefaultFlex(webAppUrl));
@@ -222,24 +412,33 @@ function handlePostback(userId, replyToken, data) {
 }
 
 function deactivateVault(vaultId, ownerLineId) {
-  const sh = getSheet();
-  const data = sh.getDataRange().getValues();
-  
-  for (let r = 1; r < data.length; r++) {
-    const row = data[r];
-    // Index 2: ownerLineId, Index 10: status (อนุญาตให้สมาชิกใน Whitelist ดำเนินการได้)
-    if (row[0] === vaultId && isAllowedUser(row[2]) && (row[10] === 'ACTIVE' || row[10] === 'REMINDER' || row[10] === 'FINAL_WARNING')) {
-      sh.getRange(r + 1, 11).setValue('DEACTIVATED'); // update status (Col 11)
-      
-      // *** BUG FIX: Force the Sheet to update immediately ***
-      SpreadsheetApp.flush(); 
-      
-      Logger.log(`Vault ${vaultId} manually DEACTIVATED by ${ownerLineId}`);
-      return true;
-    }
+  const lock = LockService.getScriptLock();
+  if (!lock.tryLock(15000)) {
+    Logger.log(`Deactivation failed: could not acquire lock for Vault ${vaultId}`);
+    return false;
   }
-  Logger.log(`Deactivation failed: Vault ${vaultId} not found or not ACTIVE/REMINDER/FINAL_WARNING for Line ID: ${ownerLineId}`);
-  return false;
+  try {
+    const sh = getSheet();
+    const data = sh.getDataRange().getValues();
+    
+    for (let r = 1; r < data.length; r++) {
+      const row = data[r];
+      // Index 2: ownerLineId, Index 10: status (อนุญาตให้สมาชิกใน Whitelist ดำเนินการได้)
+      if (row[0] === vaultId && isAllowedUser(row[2]) && isManageableVaultStatus(row[10])) {
+        sh.getRange(r + 1, 11).setValue('DEACTIVATED'); // update status (Col 11)
+        
+        // *** BUG FIX: Force the Sheet to update immediately ***
+        SpreadsheetApp.flush(); 
+        
+        Logger.log(`Vault ${vaultId} manually DEACTIVATED by ${ownerLineId}`);
+        return true;
+      }
+    }
+    Logger.log(`Deactivation failed: Vault ${vaultId} not found or not ACTIVE/REMINDER/FINAL_WARNING for Line ID: ${ownerLineId}`);
+    return false;
+  } finally {
+    lock.releaseLock();
+  }
 }
 
 function replyLine(replyToken, text) {
@@ -287,33 +486,45 @@ function replyFlex(replyToken, messageObject) {
 }
 
 /**
- * Check-in function for LINE (updates ALL active vaults for the given Line ID).
+ * Check-in function for LINE (updates ALL active/reminder/final_warning vaults in Whitelist).
  */
 function checkinByLineId(lineId) {
-  const sh = getSheet();
-  const data = sh.getDataRange().getValues();
-  const nowISO = new Date().toISOString();
-  let updatedCount = 0;
-  
-  // Index 10: status, Index 9: lastCheckinISO, Index 12: lastReminderISO
-  for (let r = 1; r < data.length; r++) {
-    const row = data[r];
-    // Shared Check-in: เช็กอินให้ทุก Vault ที่เป็นของสมาชิกใน Whitelist
-    if (isAllowedUser(row[2]) && (row[10] === 'ACTIVE' || row[10] === 'REMINDER' || row[10] === 'FINAL_WARNING')) {
-      sh.getRange(r + 1, 10).setValue(nowISO); // update lastCheckinISO (Col 10)
-      sh.getRange(r + 1, 11).setValue('ACTIVE'); // set status to ACTIVE (Col 11)
-      sh.getRange(r + 1, 13).setValue('');    // clear lastReminderISO (Col 13)
-      Logger.log(`Vault ${row[0]} checked in by LINE ID: ${lineId}. LastCheckin updated to ${nowISO}`);
-      updatedCount++;
-    }
+  const lock = LockService.getScriptLock();
+  if (!lock.tryLock(15000)) {
+    return { ok: false, message: 'ระบบกำลังประมวลผลอยู่ กรุณาลองใหม่อีกครั้งในอีกสักครู่' };
   }
-  
-  if (updatedCount > 0) {
-    // *** BUG FIX: Force the Sheet to update immediately before returning success ***
-    SpreadsheetApp.flush(); 
-    return { ok: true, message: `เช็กอินสำเร็จ! Vault ทั้ง ${updatedCount} รายการของคุณถูกต่ออายุแล้ว` };
-  } else {
-    return { ok: false, message: 'ไม่พบ Vault ที่อยู่ในสถานะ ACTIVE, REMINDER หรือ FINAL_WARNING ให้เช็กอิน' };
+
+  try {
+    const sh = getSheet();
+    const data = sh.getDataRange().getValues();
+    ensureLastCheckinSourceHeader(sh, data);
+    const nowISO = new Date().toISOString();
+    let updatedCount = 0;
+    
+    // Index 10: status, Index 9: lastCheckinISO, Index 12: lastReminderISO
+    for (let r = 1; r < data.length; r++) {
+      const row = data[r];
+      // Shared Check-in: เช็กอินให้ทุก Vault ที่เป็นของสมาชิกใน Whitelist
+      if (isAllowedUser(row[2]) && isManageableVaultStatus(row[10])) {
+        sh.getRange(r + 1, 10).setValue(nowISO); // update lastCheckinISO (Col 10)
+        sh.getRange(r + 1, 11).setValue('ACTIVE'); // set status to ACTIVE (Col 11)
+        sh.getRange(r + 1, 13).setValue('');    // clear lastReminderISO (Col 13)
+        sh.getRange(r + 1, 14).setValue('');    // clear activatedNotified (Col 14)
+        sh.getRange(r + 1, 15).setValue('LINE'); // lastCheckinSource (Col 15)
+        Logger.log(`Vault ${row[0]} checked in by LINE ID: ${lineId}. LastCheckin updated to ${nowISO}`);
+        updatedCount++;
+      }
+    }
+    
+    if (updatedCount > 0) {
+      // *** BUG FIX: Force the Sheet to update immediately before returning success ***
+      SpreadsheetApp.flush(); 
+      return { ok: true, message: `เช็กอินสำเร็จ! Vault ทั้ง ${updatedCount} รายการของคุณถูกต่ออายุแล้ว` };
+    } else {
+      return { ok: false, message: 'ไม่พบ Vault ที่อยู่ในสถานะ ACTIVE, REMINDER หรือ FINAL_WARNING ให้เช็กอิน' };
+    }
+  } finally {
+    lock.releaseLock();
   }
 }
 
@@ -325,52 +536,63 @@ function checkinByLineId(lineId) {
  * @returns {Object} {ok: boolean, error: string}
  */
 function checkinVault(ownerLineId, vaultId, ownerEmail) {
-  const sh = getSheet();
-  const data = sh.getDataRange().getValues();
-  const nowISO = new Date().toISOString();
-  
-  console.log(`[CHECKIN ATTEMPT] Vault ID: ${vaultId}, Line ID: ${ownerLineId}, Email: ${ownerEmail}`);
-
-  for (let r = 1; r < data.length; r++) {
-    const row = data[r];
-    const [
-      id, email, lineId, docId, docUrl, filesFolderId, trusteesCSV,
-      checkinDays, graceHours, lastCheckinISO, status, createdAt, lastReminderISO, activatedNotified
-    ] = row;
-    
-    // 1. Validate ID
-    if (id === vaultId) {
-      // 2. Validate Ownership (must match either LINE ID or Email)
-      if (lineId !== ownerLineId && email !== ownerEmail) {
-         console.log(`[CHECKIN FAILED] Security alert: Attempted checkin on ${vaultId} with wrong credentials (Line: ${ownerLineId}, Email: ${ownerEmail})`);
-         return { ok: false, error: 'Email/LINE ID verification failed: Owner mismatch.' };
-      }
-      
-      // 3. Validate Status
-      if (status === 'ACTIVE' || status === 'REMINDER' || status === 'FINAL_WARNING') {
-        // Update check-in time and status
-        sh.getRange(r+1, 10).setValue(nowISO); // lastCheckinISO (Col 10)
-        sh.getRange(r+1, 11).setValue('ACTIVE'); // status (Col 11)
-        sh.getRange(r+1, 13).setValue(''); // Clear lastReminderISO (Col 13)
-        sh.getRange(r+1, 14).setValue(''); // Clear activatedNotified (Col 14)
-        
-        // *** BUG FIX: Force the Sheet to update immediately ***
-        SpreadsheetApp.flush(); 
-
-        console.log(`[CHECKIN SUCCESS] Vault ${vaultId} successfully checked in. Status reset to ACTIVE.`);
-        return { ok: true, message: `Vault ${vaultId} ได้รับการยืนยันแล้ว!` };
-      } else if (status === 'ACTIVATED') {
-        console.log(`[CHECKIN FAILED] Vault ${vaultId} is already ACTIVATED and cannot be checked in.`);
-        return { ok: false, error: `Vault ${vaultId} ถูกเปิดเผยไปแล้ว ไม่สามารถเช็กอินได้อีก!` };
-      } else {
-         console.log(`[CHECKIN FAILED] Vault ${vaultId} status is ${status}. Cannot check-in.`);
-         return { ok: false, error: `Vault Status is ${status}. Cannot check-in.` };
-      }
-    }
+  const lock = LockService.getScriptLock();
+  if (!lock.tryLock(15000)) {
+    return { ok: false, error: 'ระบบกำลังประมวลผลอยู่ กรุณาลองใหม่อีกครั้ง' };
   }
 
-  console.log(`[CHECKIN FAILED] Vault ${vaultId} not found.`);
-  return { ok: false, error: `ไม่พบ Vault ID: ${vaultId}` };
+  try {
+    const sh = getSheet();
+    const data = sh.getDataRange().getValues();
+    ensureLastCheckinSourceHeader(sh, data);
+    const nowISO = new Date().toISOString();
+    
+    console.log(`[CHECKIN ATTEMPT] Vault ID: ${vaultId}, Line ID: ${ownerLineId}, Email: ${ownerEmail}`);
+
+    for (let r = 1; r < data.length; r++) {
+      const row = data[r];
+      const [
+        id, email, lineId, docId, docUrl, filesFolderId, trusteesCSV,
+        checkinDays, graceHours, lastCheckinISO, status, createdAt, lastReminderISO, activatedNotified
+      ] = row;
+      
+      // 1. Validate ID
+      if (id === vaultId) {
+        // 2. Validate Ownership (must match either LINE ID or Email)
+        if (lineId !== ownerLineId && email !== ownerEmail) {
+           console.log(`[CHECKIN FAILED] Security alert: Attempted checkin on ${vaultId} with wrong credentials (Line: ${ownerLineId}, Email: ${ownerEmail})`);
+           return { ok: false, error: 'Email/LINE ID verification failed: Owner mismatch.' };
+        }
+        
+        // 3. Validate Status
+        if (isManageableVaultStatus(status)) {
+          // Update check-in time and status
+          sh.getRange(r+1, 10).setValue(nowISO); // lastCheckinISO (Col 10)
+          sh.getRange(r+1, 11).setValue('ACTIVE'); // status (Col 11)
+          sh.getRange(r+1, 13).setValue(''); // Clear lastReminderISO (Col 13)
+          sh.getRange(r+1, 14).setValue(''); // Clear activatedNotified (Col 14)
+          sh.getRange(r+1, 15).setValue(ownerLineId ? 'LINE' : 'EMAIL'); // lastCheckinSource (Col 15)
+          
+          // *** BUG FIX: Force the Sheet to update immediately ***
+          SpreadsheetApp.flush(); 
+
+          console.log(`[CHECKIN SUCCESS] Vault ${vaultId} successfully checked in. Status reset to ACTIVE.`);
+          return { ok: true, message: `Vault ${vaultId} ได้รับการยืนยันแล้ว!` };
+        } else if (status === 'ACTIVATED') {
+          console.log(`[CHECKIN FAILED] Vault ${vaultId} is already ACTIVATED and cannot be checked in.`);
+          return { ok: false, error: `Vault ${vaultId} ถูกเปิดเผยไปแล้ว ไม่สามารถเช็กอินได้อีก!` };
+        } else {
+           console.log(`[CHECKIN FAILED] Vault ${vaultId} status is ${status}. Cannot check-in.`);
+           return { ok: false, error: `Vault Status is ${status}. Cannot check-in.` };
+        }
+      }
+    }
+
+    console.log(`[CHECKIN FAILED] Vault ${vaultId} not found.`);
+    return { ok: false, error: `ไม่พบ Vault ID: ${vaultId}` };
+  } finally {
+    lock.releaseLock();
+  }
 }
 
 function submitVault(data) {
@@ -429,9 +651,11 @@ function submitVault(data) {
     'ACTIVE', // status
     nowISO, // createdAt
     '', // lastReminderISO (empty)
-    ''  // NEW: activatedNotified (empty until owner is notified)
+    '', // activatedNotified (empty until owner is notified)
+    'CREATED' // lastCheckinSource (Col 15)
   ];
   
+  ensureLastCheckinSourceHeader(sh, sh.getDataRange().getValues());
   sh.appendRow(newRow);
   console.log(`[VAULT CREATED] New Vault ${newRow[0]}. Doc URL: ${docUrl}, Folder ID: ${filesFolderId}`);
 
@@ -594,7 +818,85 @@ function createListFlex(activeVaults) {
 }
 
 /**
- * Default Flex shown for unknown messages, with quick actions: register, checkin, list
+ * Flex to show vault status, last check-in timestamp, and check-in source (LINE / EMAIL / DEVICE:xxx)
+ */
+function createStatusFlex(activeVaults) {
+  const statusColors = {
+    ACTIVE: '#16a34a',
+    REMINDER: '#d97706',
+    FINAL_WARNING: '#dc2626'
+  };
+
+  const items = activeVaults.slice(0, 10).map((row, idx) => {
+    const vaultId = row[0];
+    const lastCheckin = formatThaiTimestamp(row[9]);
+    const status = row[10] || 'UNKNOWN';
+    const source = row[14] || 'N/A';
+    const color = statusColors[status] || '#4a5568';
+
+    return {
+      type: 'box',
+      layout: 'vertical',
+      spacing: 'xs',
+      margin: idx === 0 ? 'none' : 'md',
+      paddingAll: '10px',
+      backgroundColor: '#f8fafc',
+      cornerRadius: '8px',
+      contents: [
+        {
+          type: 'box',
+          layout: 'horizontal',
+          contents: [
+            { type: 'text', text: `Vault ${idx + 1}`, weight: 'bold', size: 'sm', flex: 2 },
+            { type: 'text', text: status, weight: 'bold', size: 'xs', color: color, align: 'end', flex: 2 }
+          ]
+        },
+        { type: 'text', text: `ID: ${vaultId}`, size: 'xxs', color: '#64748b', wrap: true },
+        { type: 'text', text: `เช็กอินล่าสุด: ${lastCheckin}`, size: 'xs', color: '#334155', wrap: true },
+        { type: 'text', text: `ช่องทาง: ${source}`, size: 'xs', color: '#0f766e', weight: 'bold', wrap: true }
+      ]
+    };
+  });
+
+  return {
+    type: 'flex',
+    altText: 'Secret Keeper: สถานะ Vault',
+    contents: {
+      type: 'bubble',
+      header: {
+        type: 'box',
+        layout: 'vertical',
+        contents: [{ type: 'text', text: '📡 สถานะ Vault & Heartbeat', size: 'md', weight: 'bold', color: '#FFFFFF', align: 'center' }],
+        backgroundColor: '#0f172a',
+        paddingAll: '12px'
+      },
+      body: {
+        type: 'box',
+        layout: 'vertical',
+        contents: items,
+        spacing: 'sm',
+        paddingAll: '12px'
+      },
+      footer: {
+        type: 'box',
+        layout: 'vertical',
+        contents: [
+          {
+            type: 'button',
+            style: 'primary',
+            color: '#00B900',
+            height: 'sm',
+            action: { type: 'postback', label: '👍 เช็กอินตอนนี้ (LINE)', data: 'action=checkin', displayText: 'ฉันยังอยู่ (Check In)' }
+          }
+        ],
+        paddingAll: '12px'
+      }
+    }
+  };
+}
+
+/**
+ * Default Flex shown for unknown messages, with quick actions: register, checkin, status, list
  */
 function createDefaultFlex(webAppUrl) {
   return {
@@ -621,6 +923,7 @@ function createDefaultFlex(webAppUrl) {
         contents: [
           { type: 'button', style: 'primary', color: '#00B900', action: { type: 'uri', label: 'Register', uri: webAppUrl } },
           { type: 'button', style: 'secondary', action: { type: 'postback', label: 'Check-in', data: 'action=checkin', displayText: 'ฉันยังอยู่ (Check In)' } },
+          { type: 'button', style: 'secondary', action: { type: 'postback', label: 'Status (ดู Heartbeat)', data: 'action=status', displayText: 'status' } },
           { type: 'button', style: 'secondary', action: { type: 'postback', label: 'List', data: 'action=list', displayText: 'ขอดูรายการ Vault' } }
         ],
         paddingAll: '12px'
@@ -936,6 +1239,13 @@ function broadcastLinePush(payloadContent) {
  */
 function scheduledCheck() {
   console.log('scheduledCheck started');
+  const lock = LockService.getScriptLock();
+  if (!lock.tryLock(30000)) {
+    console.log('scheduledCheck skipped: could not acquire ScriptLock within 30s.');
+    return;
+  }
+
+  try {
   const sh = getSheet();
   const props = getScriptProps();
   const data = sh.getDataRange().getValues();
@@ -1284,7 +1594,11 @@ function scheduledCheck() {
     }
   } // --- [END OF STEP 2: Batch reminder loop] ---
 
+  SpreadsheetApp.flush();
   console.log('scheduledCheck finished');
+  } finally {
+    lock.releaseLock();
+  }
 }
 
 
@@ -1300,7 +1614,8 @@ function listVaults() {
       status: data[r][10], // Col K
       ownerLineId: data[r][2],
       lastCheckinISO: data[r][9], // Col J
-      lastReminderISO: data[r][12] // Col M
+      lastReminderISO: data[r][12], // Col M
+      lastCheckinSource: data[r][14] || '' // Col O
     });
   }
   console.log(out);

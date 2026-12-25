@@ -10,8 +10,9 @@ Secret Keeper คือระบบที่ทำงานร่วมกัน
 
 คลังเก็บโค้ดนี้ประกอบด้วย:
 
-- `secret_keeper.js`: โค้ดหลักของ Google Apps Script ที่จัดการการสร้าง Vault, ระบบตรวจสอบตามกำหนดเวลา (Scheduler), LINE Webhook, การแจ้งเตือนแบบรวมกลุ่ม (Batch Notification), และ Flex Messages
+- `secret_keeper.js`: โค้ดหลักของ Google Apps Script ที่จัดการการสร้าง Vault, ระบบตรวจสอบตามกำหนดเวลา (Scheduler), LINE Webhook, Local Heartbeat Endpoint, การแจ้งเตือนแบบรวมกลุ่ม (Batch Notification), และ Flex Messages
 - `onboard.html`: ไฟล์ HTML แบบฟอร์มลงทะเบียน Vault ใหม่ รองรับการรับ `ownerLineId` จาก LINE, ตรวจสอบไฟล์แนบ Google Drive และมีระบบปิดหน้าจออัตโนมัติ
+- `local-agent/macos/` และ `local-agent/windows/`: สคริปต์สำหรับเครื่องคอมพิวเตอร์ Local (macOS & Windows) เพื่อส่ง Human-Activity Heartbeat ไปต่ออายุ Check-in อัตโนมัติ
 - `CloudRun/index.js` และ `CloudRun/package.json`: โค้ด Node.js (Proxy Service) สำหรับนำไป Deploy บน Google Cloud Functions หรือ Cloud Run เพื่อเป็น Proxy รับ-ส่ง LINE Webhook ไปยัง GAS ได้อย่างเสถียร 100% (ตอบกลับ 200 OK ทันที)
 
 ## 👥 Target Audience
@@ -99,8 +100,10 @@ flowchart TD
         UserResponse[User ตอบกลับ Check-in] --> CheckinMethod{ช่องทาง Check-in}
         CheckinMethod -->|LINE คำสั่ง checkin| ResetAll["ต่ออายุทุก Vault ACTIVE/REMINDER/FINAL_WARNING<br/>ของผู้ใช้ใน Whitelist (Shared Check-in)"]
         CheckinMethod -->|Email/Web Fallback Link| ResetOne[ต่ออายุ Vault เฉพาะรายการที่ระบุ]
-        ResetAll --> ResetStatus[เปลี่ยนสถานะเป็น ACTIVE<br/>อัปเดต lastCheckinISO<br/>เคลียร์ lastReminderISO & activatedNotified]
+        CheckinMethod -->|Local Computer Heartbeat| ResetLocal["ต่ออายุเฉพาะ ACTIVE/REMINDER<br/>เมื่อมี Human Activity (ไม่ปลด FINAL_WARNING)"]
+        ResetAll --> ResetStatus[เปลี่ยนสถานะเป็น ACTIVE<br/>อัปเดต lastCheckinISO & lastCheckinSource<br/>เคลียร์ lastReminderISO & activatedNotified]
         ResetOne --> ResetStatus
+        ResetLocal --> ResetStatus
         ResetStatus --> DailyCheck
     end
 
@@ -128,6 +131,7 @@ flowchart TD
     - สร้างโปรเจกต์ Google Apps Script ใหม่
     - คัดลอกเนื้อหาในไฟล์ `secret_keeper.js` และ `onboard.html` ไปวางในไฟล์โค้ด (.gs) และไฟล์ HTML (.html) ใน Apps Script Editor ตามลำดับ
     - Deploy โค้ดเป็น Web App โดยเลือกสิทธิ์การเข้าถึงเป็น "Anyone" และบันทึก URL ของ Web App ไว้ (เช่น `https://script.google.com/macros/s/DEPLOY_ID/exec`)
+    - **กรณีอัปเดตโค้ดเดิม (Production):** ใช้ **Deploy → Manage deployments → Edit (รูปดินสอ) → Version: New version → Deploy** (ห้ามกด New deployment เพื่อให้ URL เดิมไม่เปลี่ยน และไม่กระทบ LINE Webhook หรือ Local Agent)
 
 2. **ตั้งค่าตัวแปรใน Script Properties (สำคัญ)**
 
@@ -140,7 +144,8 @@ flowchart TD
     | `ADMIN_EMAIL` | อีเมลแอดมิน (ใช้ในการส่งอีเมลและรับแจ้งเตือนระบบ) | admin@example.com |
     | `BASE_WEBAPP_URL` | URL ของ Web App ที่ Deploy ไว้ในขั้นตอนที่ 1 | `https://script.google.com/macros/s/DEPLOY_ID/exec` |
     | `EMAIL_SENDER_NAME` | ชื่อผู้ส่งอีเมลที่แสดงใน Gmail (เช่น "Secret Keeper Bot") | Secret Keeper |
-    | `LINE_user_ID` | LINE User ID ของผู้ใช้ที่ได้รับอนุญาต **(รองรับหลาย ID คั่นด้วย comma `,` เช่น `U111...,U222...`)** เพื่อทำ Whitelist / Family Shared Check-in | Uxxxxxxxxxxxx,Uyyyyyyyyyyyy |
+    | `LINE_user_ID` | LINE User ID ของผู้ใช้ที่ได้รับอนุญาต **(รองรับหลาย ID คั่นด้วย comma `,` เช่น `U111...,U222...`)** เพื่อทำ Whitelist / Family Shared Check-in (ID แรกจะเป็นเจ้าของหลักสำหรับ Local Heartbeat หากไม่ได้ระบุ `OWNER_LINE_ID`) | `Uxxxxxxxxxxxx,Uyyyyyyyyyyyy` |
+    | `HEARTBEAT_SECRET` | **(ใหม่/ทางเลือก)** Secret Token อย่างน้อย 16 ตัวอักษร สำหรับยืนยันตัวตนเครื่องคอมพิวเตอร์ Local ที่ส่ง Heartbeat | สุ่มด้วย `openssl rand -hex 24` |
 
 3. **ตั้งค่า LINE OA Webhook**
 
@@ -194,11 +199,12 @@ flowchart TD
 | 11 | `createdAt` | วันที่สร้าง Vault |
 | 12 | `lastReminderISO` | วันที่/เวลาที่ส่งการแจ้งเตือนครั้งล่าสุด (ISO Format) |
 | 13 | `activatedNotified` | Timestamp เมื่อเจ้าของได้รับแจ้งเตือนหลัง Vault ถูก ACTIVATED (ป้องกันการแจ้งเตือนซ้ำ) |
+| 14 | `lastCheckinSource` | **(ใหม่)** ช่องทางที่ Check-in ล่าสุด เช่น `LINE`, `EMAIL`, `DEVICE:MacBook-Air`, `CREATED` |
 
 ### การย้ายข้อมูล (Migration) — สำหรับ Sheet เดิม
 
-- หากมีไฟล์ `VaultIndex` เดิมอยู่แล้ว ให้เพิ่มคอลัมน์ใหม่ชื่อ `activatedNotified` ที่ตำแหน่งคอลัมน์สุดท้าย (คอลัมน์ที่ 14 / Index 13)
-- เว้นว่างค่าเริ่มต้นไว้ ระบบจะถือว่า Vault ยังไม่ได้แจ้งเจ้าของจนกว่าจะมี timestamp ถูกบันทึกเมื่อเปิดเผยความลับ
+- หากมีไฟล์ `VaultIndex` เดิมที่สร้างก่อนฟีเจอร์ `activatedNotified` ให้เพิ่มคอลัมน์ชื่อ `activatedNotified` ที่คอลัมน์ 14 (Index 13) และเว้นว่างไว้
+- สำหรับคอลัมน์ 15 (`lastCheckinSource` / Index 14) **ไม่ต้องแก้ Sheet เอง** ระบบจะเติม Header และบันทึกข้อมูลให้อัตโนมัติเมื่อมีการ Check-in (รองรับแถวเก่า 100%)
 
 ## 💬 LINE Commands & Interaction
 
@@ -208,13 +214,48 @@ flowchart TD
 |---------|------|-------------|
 | `register` / `create` | Text | เริ่มต้นสร้าง Vault ใหม่ หากมี Vault ที่ ACTIVE อยู่แล้ว ระบบจะแสดง Flex Message แนะนำเมนูสร้างใหม่หรือขอดูรายการ |
 | `checkin` | Text / Postback | เช็กอินยืนยันตัวตน และรีเซ็ตเวลาสำหรับ **ทุก Vault** ของผู้ใช้ใน Whitelist (Shared Check-in) |
+| `status` | Text / Postback | **(ใหม่)** แสดงสถานะ Vault (`ACTIVE`/`REMINDER`/`FINAL_WARNING`), เวลาเช็กอินล่าสุด และช่องทาง (`LINE` / `EMAIL` / `DEVICE:...`) |
 | `list` | Text / Postback | แสดงรายการ Vault ทั้งหมดที่เปิดใช้งานอยู่ พร้อมปุ่มทางลัดสำหรับยกเลิก |
 | `deactivate` | Text | แสดง Flex Message เลือก Vault ที่ต้องการยกเลิกการทำงาน (เปลี่ยนสถานะเป็น `DEACTIVATED`) |
-| ข้อความอื่นๆ / `help` | Text | แสดง Flex Message เมนูหลัก (Main Menu) พร้อมปุ่มลัด Register, Check-in, List |
+| ข้อความอื่นๆ / `help` | Text | แสดง Flex Message เมนูหลัก (Main Menu) พร้อมปุ่มลัด Register, Check-in, Status, List |
 
 ### 🔐 Multi-user Authorization & Shared Check-in
 - บัญชี LINE ที่ยังไม่ได้เพิ่มใน `LINE_user_ID` จะได้รับข้อความแจ้งเตือนปฏิเสธ พร้อม **แสดง LINE User ID ของตนเอง** เพื่อให้คัดลอกนำไปเพิ่มใน Script Properties ได้สะดวก
-- ผู้ใช้ที่อยู่ใน Whitelist สามารถใช้ฟีเจอร์ **Shared Check-in** ร่วมกันได้ โดยการกดเช็กอิน 1 ครั้ง จะทำการต่ออายุให้กับทุก Vault ของสมาชิกในกลุ่ม Whitelist ทันที
+- ผู้ใช้ที่อยู่ใน Whitelist สามารถใช้ฟีเจอร์ **Shared Check-in** ร่วมกันได้ โดยการกดเช็กอิน 1 ครั้ง จะทำการต่ออายุให้กับทุก Vault ของสมาชิกในกลุ่ม Whitelist ทันที และระบบจะ Broadcast การแจ้งเตือนฉุกเฉินไปยังทุก ID ใน Whitelist
+
+## 💻 Local Computer Human-Activity Heartbeat (macOS & Windows)
+
+ทางเลือกเสริมสำหรับผูกกับคอมพิวเตอร์ที่ใช้งานเป็นประจำ โดยระบบจะส่ง Heartbeat ไปต่ออายุ Check-in **เฉพาะเมื่อมีมนุษย์ใช้งานจริงเท่านั้น**:
+- **Human Activity Verification:** หน้าจอต้อง **ไม่ถูกล็อก (Unlocked)** และมีการขยับเมาส์หรือพิมพ์คีย์บอร์ดจริงภายใน **10 นาที** (`HIDIdleTime` บน macOS / `GetLastInputInfo` บน Windows)
+- **Client-side Throttling:** เช็คในเครื่องทุก 15 นาที แต่ส่งเข้า GAS สูงสุด **1 ครั้งทุก 6 ชั่วโมง** (ไม่เปลือง GAS Quota และใช้ `LockService` กันชนกับ Trigger)
+- **Guarded Policy:** ต่ออายุได้เฉพาะ Vault สถานะ `ACTIVE` และ `REMINDER` เท่านั้น **จะไม่ปลดล็อก `FINAL_WARNING`** (หากเข้าสู่ `FINAL_WARNING` ต้องกด Check-in เองผ่าน LINE หรือ Email และ Agent จะแจ้งเตือนบนหน้าจอคอมด้วย)
+- **Log Rotation อัตโนมัติ:** ตัดไฟล์ Log (`heartbeat.log` รวมถึง `launchd.stdout.log` / `launchd.stderr.log` บน macOS) เมื่อเกิน 500 บรรทัด เหลือ 300 บรรทัดล่าสุด (~50–80 KB) เพื่อไม่ให้ไฟล์ Log บวม
+- **รองรับ Multi-user (`LINE_user_ID` หลาย ID):** ค่าเริ่มต้นจะต่ออายุให้เฉพาะ Vault ของ ID แรกใน `LINE_user_ID` เพื่อป้องกันเครื่องของคนหนึ่งไปต่ออายุ Vault ของอีกคน หากต้องการผูกเครื่องให้ ID อื่น สามารถระบุ `OWNER_LINE_ID="Uyyyy..."` ใน `~/.secret-keeper/config.env` (macOS) หรือ `"ownerLineId": "Uyyyy..."` ใน `%LOCALAPPDATA%\SecretKeeper\config.json` (Windows)
+- **คำแนะนำความปลอดภัย:** ควรเปิด Screen Auto-Lock (รหัสผ่าน / Touch ID / Windows Hello) บนเครื่องคอมพิวเตอร์เสมอ
+
+### วิธีติดตั้งบน macOS
+```bash
+bash local-agent/macos/install.sh
+```
+คำสั่งทดสอบและถอนการติดตั้ง:
+```bash
+~/.secret-keeper/heartbeat.sh --status
+~/.secret-keeper/heartbeat.sh --dry-run
+~/.secret-keeper/heartbeat.sh --force
+bash local-agent/macos/uninstall.sh
+```
+
+### วิธีติดตั้งบน Windows (PowerShell)
+```powershell
+powershell -ExecutionPolicy Bypass -File .\local-agent\windows\install.ps1
+```
+คำสั่งทดสอบและถอนการติดตั้ง:
+```powershell
+powershell -ExecutionPolicy Bypass -File "$env:LOCALAPPDATA\SecretKeeper\heartbeat.ps1" -Status
+powershell -ExecutionPolicy Bypass -File "$env:LOCALAPPDATA\SecretKeeper\heartbeat.ps1" -DryRun
+powershell -ExecutionPolicy Bypass -File "$env:LOCALAPPDATA\SecretKeeper\heartbeat.ps1" -Force
+powershell -ExecutionPolicy Bypass -File .\local-agent\windows\uninstall.ps1
+```
 
 ## 📧 Emergency Notifications & Escalation System
 
